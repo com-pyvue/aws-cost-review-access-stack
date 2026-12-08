@@ -74,7 +74,6 @@ Use [`cur-setup-access.yaml`](cur-setup-access.yaml) when the customer needs a n
 | --- | --- |
 | `ReviewedAccountId` | The 12-digit account ID on your order. When deploying in an AWS Organizations management account, enter the ID of the account being reviewed. |
 | `TrustedPyVueRoleArn` and `ExternalId` | The two values PyVue sends you for this account. |
-| `SetupAccessExpiresAt` | The agreed UTC cutoff for the setup role. Enter the timestamp PyVue sends you in the form `YYYY-MM-DDThh:mm:ssZ`. |
 | `EnableSupportAccess` | Choose `true` if you approve PyVue opening and following up on the backfill case. AWS grants case access at the account level. With the default `false`, PyVue prepares the request for your administrator to send. |
 
 If you use the AWS CLI, run this from the root of the repo. Use the values from your order and setup instructions in place of the examples.
@@ -89,8 +88,7 @@ aws cloudformation deploy \
   --parameter-overrides \
     ReviewedAccountId=123456789012 \
     TrustedPyVueRoleArn=arn:aws:iam::111122223333:role/replace-with-pyvue-role \
-    ExternalId=replace-with-pyvue-external-id \
-    SetupAccessExpiresAt=2027-01-15T12:00:00Z
+    ExternalId=replace-with-pyvue-external-id
 ```
 
 Add `EnableSupportAccess=true` to the parameter overrides if approved. For AWS Organizations, AWS may limit historical data to the period available to the exporting account. The export, AWS Glue crawler runs, storage and Athena queries may incur standard AWS charges.
@@ -105,11 +103,11 @@ Add `EnableSupportAccess=true` to the parameter overrides if approved. For AWS O
   python3 scripts/open-setup-console.py --profile YOUR_PYVUE_PROFILE --role-arn SETUP_ROLE_ARN
   ```
 
-- After AWS delivers the backfilled periods, run the crawler again. Verify the account ID, resource ID column, and delivered billing months through the review workgroup. The setup role expires at `SetupAccessExpiresAt`. The review role remains available until the customer removes the stack.
+- After AWS delivers the backfilled periods, run the crawler again. Verify the account ID, resource ID column, and delivered billing months through the review workgroup.
 
 ## Remove access
 
-Once the review queries have finished, delete the stack you deployed in CloudFormation. Deletion removes PyVue's roles and the review workgroup and empties and deletes the temporary results bucket. The source export, export bucket and delivery policy, and the Glue database, crawler, and its role stay in your account. Your administrator can run the retained crawler to register future billing periods. For future reviews, use the existing-export template. While the stack is active, Amazon S3 expires temporary results after seven days.
+Once the review queries have finished, delete the stack you deployed in CloudFormation. CloudFormation deletes the PyVue review role and, for a new export, the setup role. It also deletes the Athena workgroup and empties and deletes the temporary results bucket. The source export, export bucket and delivery policy, and the Glue database, crawler, and its role stay in your account. Your administrator can run the retained crawler to register future billing periods. For future reviews, use the existing-export template. While the stack is active, Amazon S3 expires temporary results after seven days.
 
 For the new-export stack, use `review_stack=pyvue-cur-setup` and `review_region=us-east-1` below.
 

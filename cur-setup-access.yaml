@@ -6,10 +6,6 @@ Parameters:
     Type: String
     AllowedPattern: '^[0-9]{12}$'
     Description: The AWS usage account covered by the signed order.
-  SetupAccessExpiresAt:
-    Type: String
-    AllowedPattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
-    Description: The UTC expiry time agreed with PyVue, in ISO 8601.
   EnableSupportAccess:
     Type: String
     Default: 'false'
@@ -238,20 +234,11 @@ Resources:
             Condition:
               StringEquals:
                 sts:ExternalId: !Ref ExternalId
-              DateLessThan:
-                aws:CurrentTime: !Ref SetupAccessExpiresAt
       Policies:
         - PolicyName: VerifyCurSetup
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Sid: ExpireExistingSessions
-                Effect: Deny
-                Action: '*'
-                Resource: '*'
-                Condition:
-                  DateGreaterThanEquals:
-                    aws:CurrentTime: !Ref SetupAccessExpiresAt
               - Effect: Allow
                 Action:
                   - bcm-data-exports:GetExport
