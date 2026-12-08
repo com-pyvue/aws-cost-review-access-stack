@@ -1,6 +1,6 @@
 # Set up PyVue Billing Review access
 
-Use this workflow when the customer asks you to deploy an access stack. Start after both parties have signed the Billing Review order and the customer has received PyVue's setup instructions. Use the template version specified in those instructions. The [README](README.md) has the parameter definitions and manual console steps.
+Use this workflow when the customer asks you to deploy an access stack. Start after both parties have signed the Billing Review order and the customer has received PyVue's setup instructions. The customer starts from the repo's `main` branch. Use the template from their local checkout and record its commit for the preview. The [README](README.md) has the parameter definitions and manual console steps.
 
 ## Confirm the account and choose the template
 
@@ -16,7 +16,7 @@ Both templates take the PyVue role ARN and per-customer external ID from PyVue's
 
 1. Check the stack name with `describe-stacks`. If a matching stack already exists, show its status and stop before creating, updating, or deleting anything. For an unfinished preview, inspect the existing change set and confirm its template and inputs before seeking approval. If you cannot tell why a lookup failed, resolve that before continuing.
 2. Validate the template with `validate-template --template-body file://PATH`. Use `create-change-set --change-set-type CREATE --capabilities CAPABILITY_IAM` with the selected stack name, a unique change set name, `--template-body file://PATH`, and the parameter file. This registers a preview in CloudFormation. The stack's AWS resources are only provisioned after execution. Record the returned change set ARN. Use `wait change-set-create-complete` and `describe-change-set` for that ARN. Limit the displayed response to status and resource changes.
-3. Show the AWS account, Region, stack name, template version, IAM grants, and resources that will be created. Explain what stays after stack deletion. The existing export stays in place. For a new export, the export, its bucket and bucket policy, and the Glue database, crawler, and crawler role are retained. In both cases, stack deletion removes PyVue's access roles, the review workgroup, and the temporary results bucket. Wait for the customer to explicitly approve the preview.
+3. Show the AWS account, Region, stack name, template filename and Git commit, IAM grants, and resources that will be created. Explain what stays after stack deletion. The existing export stays in place. For a new export, the export, its bucket and bucket policy, and the Glue database, crawler, and crawler role are retained. In both cases, stack deletion removes PyVue's access roles, the review workgroup, and the temporary results bucket. Wait for the customer to explicitly approve the preview.
 4. Run `execute-change-set` using that same approved ARN. Wait for `stack-create-complete` and verify `CREATE_COMPLETE`. If deployment fails, report the failing CloudFormation resource and reason. Check the stack's current state before retrying or proposing cleanup.
 
 ## Hand off to PyVue

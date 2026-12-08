@@ -4,7 +4,7 @@ Use the appropriate CloudFormation template after both parties sign your Billing
 
 ## Set up with Codex or Claude Code
 
-Open the release directory PyVue sent you in Codex or Claude Code, then paste this prompt.
+Clone this repository and check out `main`. Open the checkout in Codex or Claude Code, then paste the prompt below.
 
 > Set up PyVue Billing Review access using this repo. Ask me for any missing information and show me the CloudFormation changes before deploying.
 
@@ -18,7 +18,7 @@ The agent follows [AGENTS.md](AGENTS.md), uses your local AWS CLI profile, and w
 
 ### Deploy the review access stack
 
-Open the release PyVue sends you and download [`billing-review-access.yaml`](billing-review-access.yaml) for that version. In [CloudFormation](https://console.aws.amazon.com/cloudformation), verify the account and Region, then select **Create stack → With new resources → Upload a template file**. Upload the file, name the stack `pyvue-billing-review`, and set the following parameters.
+Use [`billing-review-access.yaml`](billing-review-access.yaml) from your checkout of `main`. In [CloudFormation](https://console.aws.amazon.com/cloudformation), verify the account and Region, then select **Create stack → With new resources → Upload a template file**. Upload the file, name the stack `pyvue-billing-review`, and set the following parameters.
 
 | Parameter | Value |
 | --- | --- |
@@ -33,7 +33,7 @@ Review the stack, acknowledge that CloudFormation will create IAM resources, and
 
 ### AWS CLI
 
-Run these commands from the directory containing the downloaded template. Replace the example values and verify the account returned by `get-caller-identity` before deploying.
+Run these commands from the root of the repo. Replace the example values and verify the account returned by `get-caller-identity` before deploying.
 
 ```sh
 review_region=us-east-1
@@ -66,7 +66,7 @@ If you use a customer-managed KMS key for the export, add `CurKmsKeyArn=...` to 
 
 Use [`cur-setup-access.yaml`](cur-setup-access.yaml) when the customer needs a new export. This one stack creates a private S3 bucket, an export with resource IDs for the account being reviewed, a dedicated AWS Glue database and crawler, and temporary access for PyVue. It also creates the review workgroup and temporary results bucket. Deploy it in **US East (N. Virginia), `us-east-1`**, in the AWS account that can export the agreed account's billing data. Confirm that storing the export in this Region is acceptable.
 
-1. Download `cur-setup-access.yaml` from the release PyVue sends you. In [CloudFormation](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1), select **Create stack → With new resources → Upload a template file**. Upload the file and name the stack `pyvue-cur-setup`.
+1. Use [`cur-setup-access.yaml`](cur-setup-access.yaml) from your checkout of `main`. In [CloudFormation](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1), select **Create stack → With new resources → Upload a template file**. Upload the file and name the stack `pyvue-cur-setup`.
 2. Enter the parameters below. Review the changes, acknowledge that CloudFormation will create IAM resources, and deploy the stack.
 3. After the stack reaches `CREATE_COMPLETE`, send the outputs to PyVue through your agreed contact channel. PyVue verifies the first delivery, sets up the Athena table, and checks the agreed billing history. AWS controls the delivery and backfill dates.
 
@@ -77,7 +77,7 @@ Use [`cur-setup-access.yaml`](cur-setup-access.yaml) when the customer needs a n
 | `SetupAccessExpiresAt` | The agreed UTC cutoff for the setup role. Enter the timestamp PyVue sends you in the form `YYYY-MM-DDThh:mm:ssZ`. |
 | `EnableSupportAccess` | Choose `true` if you approve PyVue opening and following up on the backfill case. AWS grants case access at the account level. With the default `false`, PyVue prepares the request for your administrator to send. |
 
-If you use the AWS CLI, run this in the directory containing the template. Use the values from your order and setup instructions in place of the examples.
+If you use the AWS CLI, run this from the root of the repo. Use the values from your order and setup instructions in place of the examples.
 
 ```sh
 aws sts get-caller-identity --region us-east-1
