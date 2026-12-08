@@ -1,0 +1,590 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Set up a customer-owned CUR 2.0 export and temporary PyVue review access.
+
+Parameters:
+  ReviewedAccountId:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+    Description: The AWS usage account covered by the signed order.
+  SetupAccessExpiresAt:
+    Type: String
+    AllowedPattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    Description: The UTC expiry time agreed with PyVue, in ISO 8601.
+  EnableSupportAccess:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Allow PyVue to open and follow up on the backfill case. Support case access is account-wide.
+  TrustedPyVueRoleArn:
+    Type: String
+    Description: The PyVue IAM role ARN supplied with the access instructions.
+    AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$'
+  ExternalId:
+    Type: String
+    NoEcho: true
+    Description: The unique external ID supplied by PyVue for this AWS account.
+    AllowedPattern: '^[A-Za-z0-9+=,.@:/_-]{16,1224}$'
+
+Rules:
+  DeploymentRegion:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
+        AssertDescription: Deploy this setup stack in us-east-1.
+
+Conditions:
+  SupportEnabled: !Equals [!Ref EnableSupportAccess, 'true']
+
+Resources:
+  ExportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ExportDeliveryPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref ExportBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DeliverCur
+            Effect: Allow
+            Principal:
+              Service: bcm-data-exports.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${ExportBucket.Arn}/*'
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:bcm-data-exports:us-east-1:${AWS::AccountId}:export/*'
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: RequireTls
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt ExportBucket.Arn
+              - !Sub '${ExportBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+                aws:PrincipalIsAWSService: 'false'
+
+  CurExport:
+    Type: AWS::BCMDataExports::Export
+    DependsOn: ExportDeliveryPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Export:
+        Name: !Sub 'pyvue-billing-review-${ReviewedAccountId}'
+        Description: Resource-level billing data for the account in the PyVue Billing Review.
+        RefreshCadence:
+          Frequency: SYNCHRONOUS
+        DataQuery:
+          QueryStatement: !Sub >-
+            SELECT bill_billing_period_start_date, bill_billing_period_end_date,
+            line_item_usage_account_id, line_item_usage_start_date, line_item_usage_end_date,
+            line_item_resource_id, line_item_product_code, line_item_usage_type,
+            line_item_operation, line_item_line_item_type, line_item_unblended_cost,
+            line_item_usage_amount, line_item_currency_code, pricing_unit, product
+            FROM COST_AND_USAGE_REPORT
+            WHERE line_item_usage_account_id = '${ReviewedAccountId}'
+          TableConfigurations:
+            COST_AND_USAGE_REPORT:
+              INCLUDE_RESOURCES: 'TRUE'
+              TIME_GRANULARITY: 'HOURLY'
+        DestinationConfigurations:
+          S3Destination:
+            S3Bucket: !Ref ExportBucket
+            S3Prefix: pyvue
+            S3Region: !Ref AWS::Region
+            S3OutputConfigurations:
+              OutputType: ATHENA
+              Format: PARQUET
+              Compression: PARQUET
+              Overwrite: OVERWRITE_REPORT
+
+  CurCatalogDatabase:
+    Type: AWS::Glue::Database
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub 'pyvue_cur_${ReviewedAccountId}'
+        Description: Billing export catalog for the account in the PyVue Billing Review.
+        CreateTableDefaultPermissions: []
+
+  CurCrawlerRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Customer-owned Glue role for the dedicated CUR 2.0 data prefix and catalog.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CrawlCurExport
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt ExportBucket.Arn
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ExportBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: !Sub 'pyvue/pyvue-billing-review-${ReviewedAccountId}/data/*'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${ExportBucket.Arn}/pyvue/pyvue-billing-review-${ReviewedAccountId}/data/*'
+              - Effect: Allow
+                Action:
+                  - glue:GetCatalog
+                  - glue:GetDataCatalogEncryptionSettings
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+              - Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:UpdateDatabase
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurCatalogDatabase}'
+              - Effect: Allow
+                Action:
+                  - glue:BatchCreatePartition
+                  - glue:BatchGetPartition
+                  - glue:BatchUpdatePartition
+                  - glue:CreatePartition
+                  - glue:CreateTable
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:UpdatePartition
+                  - glue:UpdateTable
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurCatalogDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${CurCatalogDatabase}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/crawlers'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/crawlers:log-stream:pyvue-billing-review-${ReviewedAccountId}*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Glue
+
+  CurCrawler:
+    Type: AWS::Glue::Crawler
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub 'pyvue-billing-review-${ReviewedAccountId}'
+      Role: !GetAtt CurCrawlerRole.Arn
+      DatabaseName: !Ref CurCatalogDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub 's3://${ExportBucket}/pyvue/pyvue-billing-review-${ReviewedAccountId}/data/'
+      SchemaChangePolicy:
+        DeleteBehavior: LOG
+        UpdateBehavior: UPDATE_IN_DATABASE
+      Configuration: >-
+        {"Version":1.0,"Grouping":{"TableGroupingPolicy":"CombineCompatibleSchemas","TableLevelConfiguration":3},
+        "CrawlerOutput":{"Tables":{"TableThreshold":1},"Partitions":{"AddOrUpdateBehavior":"InheritFromTable"}}}
+
+  CurSetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Temporary access to check CUR delivery, run the dedicated crawler, and request backfill if enabled.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPyVueRoleArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+              DateLessThan:
+                aws:CurrentTime: !Ref SetupAccessExpiresAt
+      Policies:
+        - PolicyName: VerifyCurSetup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ExpireExistingSessions
+                Effect: Deny
+                Action: '*'
+                Resource: '*'
+                Condition:
+                  DateGreaterThanEquals:
+                    aws:CurrentTime: !Ref SetupAccessExpiresAt
+              - Effect: Allow
+                Action:
+                  - bcm-data-exports:GetExport
+                  - bcm-data-exports:ListExecutions
+                Resource: !GetAtt CurExport.ExportArn
+              - Effect: Allow
+                Action:
+                  - glue:GetCrawler
+                  - glue:StartCrawler
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/${CurCrawler}'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ExportBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: !Sub 'pyvue/pyvue-billing-review-${ReviewedAccountId}/*'
+        - !If
+          - SupportEnabled
+          - PolicyName: RequestBillingBackfill
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - support:AddCommunicationToCase
+                    - support:CreateCase
+                    - support:DescribeCases
+                    - support:DescribeCommunications
+                    - support:DescribeCreateCaseOptions
+                    - support:DescribeIssueTypes
+                    - support:DescribeServices
+                    - support:DescribeSeverityLevels
+                    - support:DescribeSupportLevel
+                    - support:SearchForCases
+                    - support-console:CheckSubscription
+                    - support-console:CreateCaseDraft
+                    - support-console:DeleteCaseDraft
+                    - support-console:DescribeDynamicHelp
+                    - support-console:GetAccountGovCloudEnabled
+                    - support-console:GetBanner
+                    - support-console:GetQuestionnaire
+                  Resource: '*'
+          - !Ref AWS::NoValue
+
+  ResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTemporaryResults
+            Status: Enabled
+            ExpirationInDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  ResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResultsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTls
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt ResultsBucket.Arn
+              - !Sub '${ResultsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+                aws:PrincipalIsAWSService: 'false'
+
+  CleanupLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
+
+  ResultsCleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub 'lambda.${AWS::URLSuffix}'
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EmptyReviewResultsBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:ListBucketVersions
+                Resource: !GetAtt ResultsBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub '${ResultsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CleanupLogs.Arn
+
+  ResultsCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Empty the review results bucket before CloudFormation deletes it.
+      Handler: index.handler
+      Runtime: python3.13
+      Timeout: 300
+      Role: !GetAtt ResultsCleanupRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref CleanupLogs
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          from botocore.exceptions import ClientError
+
+          s3 = boto3.client("s3")
+
+          def abort_uploads(target):
+              for page in s3.get_paginator("list_multipart_uploads").paginate(**target):
+                  for upload in page.get("Uploads", []):
+                      try:
+                          s3.abort_multipart_upload(**target, Key=upload["Key"], UploadId=upload["UploadId"])
+                      except ClientError as error:
+                          if error.response["Error"]["Code"] != "NoSuchUpload":
+                              raise
+
+          def empty_bucket(target):
+              abort_uploads(target)
+              versioned = s3.get_bucket_versioning(**target).get("Status") in ("Enabled", "Suspended")
+
+              while True:
+                  if versioned:
+                      page = s3.list_object_versions(**target)
+                      objects = [
+                          {"Key": item["Key"], "VersionId": item["VersionId"]}
+                          for item in page.get("Versions", []) + page.get("DeleteMarkers", [])
+                      ]
+                  else:
+                      page = s3.list_objects_v2(**target)
+                      objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+
+                  if not objects:
+                      return
+
+                  result = s3.delete_objects(**target, Delete={"Objects": objects, "Quiet": True})
+                  if result.get("Errors"):
+                      raise RuntimeError("S3 could not empty the results bucket: " + result["Errors"][0]["Code"])
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              target = {"Bucket": props["BucketName"], "ExpectedBucketOwner": props["AccountId"]}
+
+              try:
+                  if event["RequestType"] == "Delete":
+                      try:
+                          empty_bucket(target)
+                      except ClientError as error:
+                          if error.response["Error"]["Code"] != "NoSuchBucket":
+                              raise
+              except Exception as error:
+                  print(f"Results bucket cleanup failed: {error}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, target["Bucket"], reason=str(error)[:512])
+                  return
+
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, target["Bucket"])
+
+  EmptyResultsOnDelete:
+    Type: Custom::EmptyReviewResultsBucket
+    DependsOn: ResultsBucketPolicy
+    Properties:
+      ServiceToken: !GetAtt ResultsCleanupFunction.Arn
+      ServiceTimeout: '330'
+      BucketName: !Ref ResultsBucket
+      AccountId: !Ref AWS::AccountId
+
+  ReviewWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    # CloudFormation removes the review role and workgroup before emptying the bucket.
+    DependsOn: EmptyResultsOnDelete
+    Properties:
+      Name: !Sub 'pyvue-${ResultsBucket}'
+      Description: Dedicated workgroup for the PyVue AWS Billing Review.
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        ResultConfiguration:
+          ExpectedBucketOwner: !Ref AWS::AccountId
+          OutputLocation: !Sub 's3://${ResultsBucket}/queries/'
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+
+  ReviewRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Temporary PyVue access to the agreed CUR 2.0 table and dedicated query results.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPyVueRoleArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: BillingReview
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RunQueriesInReviewWorkgroup
+                Effect: Allow
+                Action:
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:GetWorkGroup
+                  - athena:StartQueryExecution
+                  - athena:StopQueryExecution
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ReviewWorkGroup}'
+              - Sid: ReadCurDatabase
+                Effect: Allow
+                Action: glue:GetDatabase
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurCatalogDatabase}'
+              - Sid: ReadCurTableAndPartitions
+                Effect: Allow
+                Action:
+                  - glue:BatchGetPartition
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:GetTable
+                  - glue:GetTables
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurCatalogDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${CurCatalogDatabase}/*'
+              - Sid: LocateCurBucket
+                Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt ExportBucket.Arn
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+              - Sid: ListCurDataPrefix
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ExportBucket.Arn
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+                  StringLike:
+                    s3:prefix: !Sub 'pyvue/pyvue-billing-review-${ReviewedAccountId}/data/*'
+              - Sid: ReadCurObjects
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${ExportBucket.Arn}/pyvue/pyvue-billing-review-${ReviewedAccountId}/data/*'
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+              - Sid: LocateAndListResultsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                Resource: !GetAtt ResultsBucket.Arn
+              - Sid: ManageTemporaryQueryResults
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:ListMultipartUploadParts
+                  - s3:PutObject
+                Resource: !Sub '${ResultsBucket.Arn}/queries/*'
+
+Outputs:
+  ReviewRoleArn:
+    Description: Send this role ARN to PyVue.
+    Value: !GetAtt ReviewRole.Arn
+  AthenaWorkGroupName:
+    Description: Send this workgroup name to PyVue.
+    Value: !Ref ReviewWorkGroup
+  QueryResultsS3Uri:
+    Description: Customer-owned location for temporary query results.
+    Value: !Sub 's3://${ResultsBucket}/queries/'
+  SetupRoleArn:
+    Description: Send this temporary setup role ARN to PyVue.
+    Value: !GetAtt CurSetupRole.Arn
+  ExportArn:
+    Description: The retained CUR 2.0 export ARN.
+    Value: !GetAtt CurExport.ExportArn
+  ExportBucketName:
+    Description: The retained CUR 2.0 S3 bucket.
+    Value: !Ref ExportBucket
+  GlueDatabaseName:
+    Description: The retained Glue database for the new export.
+    Value: !Ref CurCatalogDatabase
+  CrawlerName:
+    Description: The retained Glue crawler for the new export.
+    Value: !Ref CurCrawler

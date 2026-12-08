@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Give PyVue temporary Athena access to one existing CUR 2.0 export.
+
+Parameters:
+  TrustedPyVueRoleArn:
+    Type: String
+    Description: The PyVue IAM role ARN supplied with the access instructions.
+    AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$'
+  ExternalId:
+    Type: String
+    NoEcho: true
+    Description: The unique external ID supplied by PyVue for this AWS account.
+    AllowedPattern: '^[A-Za-z0-9+=,.@:/_-]{16,1224}$'
+  CurBucketName:
+    Type: String
+    Description: The S3 bucket containing the existing CUR 2.0 table data in this account and Region.
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  CurDataPrefix:
+    Type: String
+    Description: The S3 key prefix for the table data, ending in a slash. Example billing/cur20/data/
+    AllowedPattern: '^[A-Za-z0-9._+=@-][A-Za-z0-9._+=@/-]*/$'
+  CurDatabaseName:
+    Type: String
+    Description: The existing Glue database in AwsDataCatalog.
+    AllowedPattern: '^[a-z0-9_][a-z0-9_-]{0,254}$'
+  CurTableName:
+    Type: String
+    Description: The existing CUR 2.0 Glue table in that database.
+    AllowedPattern: '^[a-z0-9_][a-z0-9_-]{0,254}$'
+  CurKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: Optional customer-managed KMS key ARN used to encrypt the source CUR objects.
+    AllowedPattern: '^$|^arn:(aws|aws-us-gov|aws-cn):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
+
+Conditions:
+  HasCurKmsKey: !Not [!Equals [!Ref CurKmsKeyArn, '']]
+
+Resources:
+  ResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTemporaryResults
+            Status: Enabled
+            ExpirationInDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  ResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResultsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTls
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt ResultsBucket.Arn
+              - !Sub '${ResultsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+                aws:PrincipalIsAWSService: 'false'
+
+  CleanupLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
+
+  ResultsCleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub 'lambda.${AWS::URLSuffix}'
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EmptyReviewResultsBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:ListBucketVersions
+                Resource: !GetAtt ResultsBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub '${ResultsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CleanupLogs.Arn
+
+  ResultsCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Empty the review results bucket before CloudFormation deletes it.
+      Handler: index.handler
+      Runtime: python3.13
+      Timeout: 300
+      Role: !GetAtt ResultsCleanupRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref CleanupLogs
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          from botocore.exceptions import ClientError
+
+          s3 = boto3.client("s3")
+
+          def abort_uploads(target):
+              for page in s3.get_paginator("list_multipart_uploads").paginate(**target):
+                  for upload in page.get("Uploads", []):
+                      try:
+                          s3.abort_multipart_upload(**target, Key=upload["Key"], UploadId=upload["UploadId"])
+                      except ClientError as error:
+                          if error.response["Error"]["Code"] != "NoSuchUpload":
+                              raise
+
+          def empty_bucket(target):
+              abort_uploads(target)
+              versioned = s3.get_bucket_versioning(**target).get("Status") in ("Enabled", "Suspended")
+
+              while True:
+                  if versioned:
+                      page = s3.list_object_versions(**target)
+                      objects = [
+                          {"Key": item["Key"], "VersionId": item["VersionId"]}
+                          for item in page.get("Versions", []) + page.get("DeleteMarkers", [])
+                      ]
+                  else:
+                      page = s3.list_objects_v2(**target)
+                      objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+
+                  if not objects:
+                      return
+
+                  result = s3.delete_objects(**target, Delete={"Objects": objects, "Quiet": True})
+                  if result.get("Errors"):
+                      raise RuntimeError("S3 could not empty the results bucket: " + result["Errors"][0]["Code"])
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              target = {"Bucket": props["BucketName"], "ExpectedBucketOwner": props["AccountId"]}
+
+              try:
+                  if event["RequestType"] == "Delete":
+                      try:
+                          empty_bucket(target)
+                      except ClientError as error:
+                          if error.response["Error"]["Code"] != "NoSuchBucket":
+                              raise
+              except Exception as error:
+                  print(f"Results bucket cleanup failed: {error}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, target["Bucket"], reason=str(error)[:512])
+                  return
+
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, target["Bucket"])
+
+  EmptyResultsOnDelete:
+    Type: Custom::EmptyReviewResultsBucket
+    DependsOn: ResultsBucketPolicy
+    Properties:
+      ServiceToken: !GetAtt ResultsCleanupFunction.Arn
+      ServiceTimeout: '330'
+      BucketName: !Ref ResultsBucket
+      AccountId: !Ref AWS::AccountId
+
+  ReviewWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    # CloudFormation removes the review role and workgroup before emptying the bucket.
+    DependsOn: EmptyResultsOnDelete
+    Properties:
+      Name: !Sub 'pyvue-${ResultsBucket}'
+      Description: Dedicated workgroup for the PyVue AWS Billing Review.
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        ResultConfiguration:
+          ExpectedBucketOwner: !Ref AWS::AccountId
+          OutputLocation: !Sub 's3://${ResultsBucket}/queries/'
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+
+  ReviewRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Temporary PyVue access to the agreed CUR 2.0 table and dedicated query results.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPyVueRoleArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: BillingReview
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RunQueriesInReviewWorkgroup
+                Effect: Allow
+                Action:
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:GetWorkGroup
+                  - athena:StartQueryExecution
+                  - athena:StopQueryExecution
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ReviewWorkGroup}'
+              - Sid: ReadCurDatabase
+                Effect: Allow
+                Action: glue:GetDatabase
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurDatabaseName}'
+              - Sid: ReadCurTableAndPartitions
+                Effect: Allow
+                Action:
+                  - glue:BatchGetPartition
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:GetTable
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${CurDatabaseName}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${CurDatabaseName}/${CurTableName}'
+              - Sid: LocateCurBucket
+                Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${CurBucketName}'
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+              - Sid: ListCurDataPrefix
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${CurBucketName}'
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+                  StringLike:
+                    s3:prefix: !Sub '${CurDataPrefix}*'
+              - Sid: ReadCurObjects
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${CurBucketName}/${CurDataPrefix}*'
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+                  ForAnyValue:StringEquals:
+                    aws:CalledVia: !Sub 'athena.${AWS::URLSuffix}'
+              - Sid: LocateAndListResultsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                Resource: !GetAtt ResultsBucket.Arn
+              - Sid: ManageTemporaryQueryResults
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                  - s3:GetObject
+                  - s3:ListMultipartUploadParts
+                  - s3:PutObject
+                Resource: !Sub '${ResultsBucket.Arn}/queries/*'
+              - !If
+                - HasCurKmsKey
+                - Sid: DecryptCurObjectsViaS3
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref CurKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
+                    StringLike:
+                      kms:EncryptionContext:aws:s3:arn:
+                        - !Sub 'arn:${AWS::Partition}:s3:::${CurBucketName}/${CurDataPrefix}*'
+                        # With S3 Bucket Keys, the encryption context contains the bucket ARN.
+                        - !Sub 'arn:${AWS::Partition}:s3:::${CurBucketName}'
+                - !Ref AWS::NoValue
+
+Outputs:
+  ReviewRoleArn:
+    Description: Send this role ARN to PyVue.
+    Value: !GetAtt ReviewRole.Arn
+  AthenaWorkGroupName:
+    Description: Send this workgroup name to PyVue.
+    Value: !Ref ReviewWorkGroup
+  QueryResultsS3Uri:
+    Description: Customer-owned location for temporary query results.
+    Value: !Sub 's3://${ResultsBucket}/queries/'
